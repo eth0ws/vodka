@@ -10,10 +10,30 @@ const NVIDIA_VENDOR_ID: u32 = 0x10de;
 const AMD_VENDOR_ID: u32 = 0x1002;
 const INTEL_VENDOR_ID: u32 = 0x8086;
 
+#[cfg(target_os = "linux")]
+use super::bus;
+// Windows includes this file directly for the DRM fixture tests.
+#[cfg(all(windows, test))]
+#[path = "bus.rs"]
+mod bus;
+
+#[derive(Default)]
+pub(super) struct Inventory {
+    pub(super) count: usize,
+    has_nvidia: bool,
+    buses: Vec<bus::Adapter>,
+}
+
+impl Inventory {
+    pub(super) fn bus_check(&self) -> Option<crate::pcsetup::Check> {
+        bus::check(&self.buses)
+    }
+}
+
 struct Card {
     label: String,
     driver: String,
-    vendor_id: Option<u32>,
+    vendor_id: u32,
     vram_bytes: Option<usize>,
     boot_vga: bool,
 }
@@ -29,7 +49,10 @@ fn read_pci_vendor_device(device: &Path, info: &str) -> Option<(String, String)>
     }
     let hex4 = |file: &str| {
         let raw = fs::read_to_string(device.join(file)).ok()?;
-        let hex = raw.trim().strip_prefix("0x").or_else(|| raw.trim().strip_prefix("0X"))?;
+        let hex = raw
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| raw.trim().strip_prefix("0X"))?;
         if hex.len() == 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             Some(hex.to_ascii_uppercase())
         } else {
@@ -47,13 +70,12 @@ fn pick_primary(cards: &[Card]) -> Option<&Card> {
     // systems are discrete GPUs), then highest reported VRAM, then boot_vga,
     // then known GPU vendors.
     cards.iter().max_by_key(|card| {
-        let nvidia = card.vendor_id == Some(NVIDIA_VENDOR_ID);
         let known_vendor = matches!(
             card.vendor_id,
-            Some(NVIDIA_VENDOR_ID | AMD_VENDOR_ID | INTEL_VENDOR_ID)
+            NVIDIA_VENDOR_ID | AMD_VENDOR_ID | INTEL_VENDOR_ID
         );
         (
-            nvidia,
+            card.vendor_id == NVIDIA_VENDOR_ID,
             card.vram_bytes.unwrap_or(0),
             card.boot_vga,
             known_vendor,
@@ -61,7 +83,28 @@ fn pick_primary(cards: &[Card]) -> Option<&Card> {
     })
 }
 
-fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> (usize, bool) {
+// Generic amdgpu PCI IDs can cover several products. Match the PCI revision
+// against the host's libdrm table when sysfs has no marketing name.
+fn amd_model(root: &Path, device: &Path, id: &str) -> Option<String> {
+    if let Ok(name) = fs::read_to_string(device.join("product_name"))
+        && name.contains("RX")
+    {
+        return Some(name.trim().to_owned());
+    }
+    let hex = |s: &str| u16::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let revision = hex(&fs::read_to_string(device.join("revision")).ok()?)?;
+    let ids = fs::read_to_string(root.join("usr/share/libdrm/amdgpu.ids")).ok()?;
+    ids.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ',').map(str::trim);
+        if fields.next()?.eq_ignore_ascii_case(id) && hex(fields.next()?)? == revision {
+            return Some(fields.next()?.to_owned());
+        }
+        None
+    })
+}
+
+fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
+    let mut inventory = Inventory::default();
     if let Ok(os) = fs::read_to_string(root.join("etc/os-release"))
         && let Some(name) = os
             .lines()
@@ -70,7 +113,7 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> (usize, bool)
         hardware.os = name.trim_matches('"').to_owned();
     }
     let Ok(entries) = fs::read_dir(root.join("sys/class/drm")) else {
-        return (0, false);
+        return inventory;
     };
     let mut cards = Vec::new();
     for entry in entries.flatten() {
@@ -89,14 +132,17 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> (usize, bool)
         let Some((vendor, id)) = read_pci_vendor_device(&device, &info) else {
             continue;
         };
-        let vendor_id = u32::from_str_radix(&vendor, 16).ok();
+        let Ok(vendor_id) = u32::from_str_radix(&vendor, 16) else {
+            continue;
+        };
+        inventory.has_nvidia |= vendor_id == NVIDIA_VENDOR_ID;
         let driver = field("DRIVER=").unwrap_or("unknown");
         let version = fs::read_to_string(device.join("driver/module/version")).unwrap_or_default();
         let slot = field("PCI_SLOT_NAME=").unwrap_or_default();
         let gpu = nvidia.lines().find_map(|line| {
             let mut fields = line.split(',').map(str::trim);
             let address = fields.next()?;
-            if vendor_id != Some(NVIDIA_VENDOR_ID)
+            if vendor_id != NVIDIA_VENDOR_ID
                 || slot.is_empty()
                 || !address
                     .trim_start_matches('0')
@@ -123,6 +169,17 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> (usize, bool)
                     .ok()
             })
             .filter(|v| *v > 0);
+        let amd = if vendor_id == AMD_VENDOR_ID {
+            amd_model(root, &device, &id)
+        } else {
+            None
+        };
+        let model = gpu.map(|(name, _)| name).or(amd.as_deref());
+        inventory
+            .buses
+            .extend(bus::adapter(&device, vendor_id, model, vram, &name));
+        // Keep the additional model lookup local to Health. The shared GPU
+        // label also drives architecture-dependent launch settings.
         let label = gpu.map_or_else(
             || format!("{name} PCI {vendor}:{id}"),
             |(label, _)| format!("{name} {label}"),
@@ -140,11 +197,11 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> (usize, bool)
             boot_vga,
         });
     }
-    let count = cards.len();
-    let has_nvidia = cards.iter().any(|c| c.vendor_id == Some(NVIDIA_VENDOR_ID));
+    inventory.count = cards.len();
     cards.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.driver.cmp(&b.driver)));
     if let Some(primary) = pick_primary(&cards) {
-        hardware.vendor_id = primary.vendor_id;
+        hardware.arch = crate::hardware::architecture(Some(&primary.label));
+        hardware.vendor_id = Some(primary.vendor_id);
         hardware.vram_bytes = primary.vram_bytes;
     }
     if !cards.is_empty() {
@@ -153,21 +210,30 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> (usize, bool)
         hardware.gpu = Some(gpus.join(", "));
         hardware.driver = Some(drivers.join(", "));
     }
-    (count, has_nvidia)
+    inventory
+}
+
+fn empty_hardware() -> Hardware {
+    Hardware {
+        arch: "unknown".into(),
+        gpu: None,
+        vendor_id: None,
+        vram_bytes: None,
+        display_width: None,
+        display_height: None,
+        logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        os: std::env::consts::OS.to_owned(),
+        driver: None,
+        driver_version: None,
+        additional_adapters: vec![],
+    }
 }
 
 #[test]
 fn linux_facts_skip_connectors_and_exclude_unrelated_device_fields() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let mut hw = Hardware {
-        gpu: None,
-        vendor_id: None,
-        vram_bytes: None,
-        logical_cores: 4,
-        os: "linux".into(),
-        driver: None,
-    };
+    let mut hw = empty_hardware();
     describe(&mut hw, root, "");
     assert!(hw.gpu.is_none());
     fs::create_dir(root.join("etc")).unwrap();
@@ -224,31 +290,26 @@ fn query_nvidia_smi() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn probe() -> (Hardware, usize) {
-    let mut hardware = Hardware {
-        driver: None,
-        gpu: None,
-        vendor_id: None,
-        vram_bytes: None,
-        logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
-        os: std::env::consts::OS.to_owned(),
-    };
+fn probe() -> (Hardware, Inventory) {
+    let mut hardware = empty_hardware();
     let root = Path::new("/");
-    let (mut count, has_nvidia) = describe(&mut hardware, root, "");
-    if has_nvidia && let Some(nvidia) = query_nvidia_smi() {
-        (count, _) = describe(&mut hardware, root, &nvidia);
+    let mut inventory = describe(&mut hardware, root, "");
+    if inventory.has_nvidia
+        && let Some(nvidia) = query_nvidia_smi()
+    {
+        inventory = describe(&mut hardware, root, &nvidia);
     }
     if let Ok(kernel) = fs::read_to_string("/proc/sys/kernel/osrelease") {
         hardware
             .os
             .push_str(&format!(" (kernel {})", kernel.trim()));
     }
-    (hardware, count)
+    (hardware, inventory)
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn cached() -> &'static (Hardware, usize) {
-    static CACHE: std::sync::OnceLock<(Hardware, usize)> = std::sync::OnceLock::new();
+pub(super) fn cached() -> &'static (Hardware, Inventory) {
+    static CACHE: std::sync::OnceLock<(Hardware, Inventory)> = std::sync::OnceLock::new();
     CACHE.get_or_init(probe)
 }
 #[cfg(target_os = "linux")]
@@ -266,21 +327,15 @@ fn vram_is_correlated_by_pci_address() {
         "PCI_ID=10DE:1234\nPCI_SLOT_NAME=0000:04:00.0\n",
     )
     .unwrap();
-    let mut h = Hardware {
-        gpu: None,
-        vendor_id: None,
-        vram_bytes: None,
-        logical_cores: 1,
-        os: String::new(),
-        driver: None,
-    };
+    let mut h = empty_hardware();
     assert_eq!(
         describe(
             &mut h,
             t.path(),
             "00000000:01:00.0, Other, 1024\n00000000:04:00.0, Card, 4096"
-        ),
-        (1, true)
+        )
+        .count,
+        1
     );
     assert_eq!(h.vendor_id, Some(0x10de));
     assert_eq!(h.vram_bytes, Some(4096 * 1024 * 1024));
@@ -308,28 +363,20 @@ fn hybrid_nvidia_and_igpu_selects_nvidia_vendor_and_vram() {
     fs::write(igpu.join("boot_vga"), "0\n").unwrap();
     fs::write(igpu.join("mem_info_vram_total"), "536870912\n").unwrap();
 
-    let mut h = Hardware {
-        gpu: None,
-        vendor_id: None,
-        vram_bytes: None,
-        logical_cores: 1,
-        os: String::new(),
-        driver: None,
-    };
+    let mut h = empty_hardware();
     // Initial pass without nvidia-smi still detects NVIDIA and flags has_nvidia.
-    assert_eq!(describe(&mut h, t.path(), ""), (2, true));
+    let inventory = describe(&mut h, t.path(), "");
+    assert_eq!((inventory.count, inventory.has_nvidia), (2, true));
     assert_eq!(h.vendor_id, Some(0x10de));
     assert_eq!(h.vram_bytes, None);
 
     // Second pass with nvidia-smi fills in RTX name and VRAM while listing both adapters.
-    assert_eq!(
-        describe(
-            &mut h,
-            t.path(),
-            "00000000:01:00.0, NVIDIA GeForce RTX 5080, 16303\n"
-        ),
-        (2, true)
+    let inventory = describe(
+        &mut h,
+        t.path(),
+        "00000000:01:00.0, NVIDIA GeForce RTX 5080, 16303\n",
     );
+    assert_eq!((inventory.count, inventory.has_nvidia), (2, true));
     assert_eq!(h.vendor_id, Some(0x10de));
     assert_eq!(h.vram_bytes, Some(16303 * 1024 * 1024));
     assert_eq!(
@@ -349,15 +396,9 @@ fn hybrid_amd_dgpu_and_igpu_prefers_higher_vram_adapter() {
     fs::write(dgpu.join("uevent"), "DRIVER=amdgpu\nPCI_ID=1002:744C\n").unwrap();
     fs::write(dgpu.join("mem_info_vram_total"), "25753026560\n").unwrap();
 
-    let mut h = Hardware {
-        gpu: None,
-        vendor_id: None,
-        vram_bytes: None,
-        logical_cores: 1,
-        os: String::new(),
-        driver: None,
-    };
-    assert_eq!(describe(&mut h, t.path(), ""), (2, false));
+    let mut h = empty_hardware();
+    let inventory = describe(&mut h, t.path(), "");
+    assert_eq!((inventory.count, inventory.has_nvidia), (2, false));
     assert_eq!(h.vendor_id, Some(0x1002));
     assert_eq!(h.vram_bytes, Some(25_753_026_560));
 }
@@ -367,27 +408,80 @@ fn vendor_and_device_sysfs_fallback_works_when_pci_id_missing() {
     let t = tempfile::tempdir().unwrap();
     let nv = t.path().join("sys/class/drm/card0/device");
     fs::create_dir_all(&nv).unwrap();
-    fs::write(nv.join("uevent"), "DRIVER=nvidia\nPCI_SLOT_NAME=0000:01:00.0\n").unwrap();
+    fs::write(
+        nv.join("uevent"),
+        "DRIVER=nvidia\nPCI_SLOT_NAME=0000:01:00.0\n",
+    )
+    .unwrap();
     fs::write(nv.join("vendor"), "0x10de\n").unwrap();
     fs::write(nv.join("device"), "0x2c02\n").unwrap();
 
-    let mut h = Hardware {
-        gpu: None,
-        vendor_id: None,
-        vram_bytes: None,
-        logical_cores: 1,
-        os: String::new(),
-        driver: None,
-    };
-    assert_eq!(
-        describe(
-            &mut h,
-            t.path(),
-            "00000000:01:00.0, NVIDIA GeForce RTX 5080, 16303\n"
-        ),
-        (1, true)
+    let mut h = empty_hardware();
+    let inventory = describe(
+        &mut h,
+        t.path(),
+        "00000000:01:00.0, NVIDIA GeForce RTX 5080, 16303\n",
     );
+    assert_eq!((inventory.count, inventory.has_nvidia), (1, true));
     assert_eq!(h.vendor_id, Some(0x10de));
     assert_eq!(h.vram_bytes, Some(16303 * 1024 * 1024));
     assert_eq!(h.gpu.as_deref(), Some("card0 NVIDIA GeForce RTX 5080"));
+}
+
+#[test]
+fn mixed_cards_keep_bus_reports_separate_and_guest_unselected() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let amd = root.join("sys/class/drm/card1/device");
+    let nv = root.join("sys/class/drm/card0/device");
+    let drm = root.join("usr/share/libdrm");
+    for d in [&amd, &nv, &drm] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(amd.join("uevent"), "PCI_ID=1002:73BF\n").unwrap();
+    fs::write(amd.join("revision"), "0xc3\n").unwrap();
+    fs::write(
+        drm.join("amdgpu.ids"),
+        "# test\n73BF, C2, Other\n73BF,\tC3,\tAMD Radeon RX 6800\n",
+    )
+    .unwrap();
+    fs::write(amd.join("mem_info_vram_total"), "17179869184").unwrap();
+    fs::write(amd.join("resource"), "0x100000000 0x10fffffff 0x14220c\n").unwrap();
+    let mut single = empty_hardware();
+    assert!(describe(&mut single, root, "").bus_check().is_some());
+    assert_eq!(single.gpu.as_deref(), Some("card1 PCI 1002:73BF"));
+    assert_eq!(single.arch, "unknown");
+    fs::write(
+        nv.join("uevent"),
+        "PCI_ID=10DE:1234\nPCI_SLOT_NAME=0000:04:00.0\n",
+    )
+    .unwrap();
+    fs::write(nv.join("current_link_width"), "8").unwrap();
+    fs::write(nv.join("max_link_width"), "8").unwrap();
+    let mut hw = empty_hardware();
+    assert!(describe(&mut hw, root, "").has_nvidia);
+    let inventory = describe(
+        &mut hw,
+        root,
+        "00000000:04:00.0, NVIDIA GeForce RTX 3070, 8192",
+    );
+    let check = inventory.bus_check().unwrap();
+    assert_eq!(inventory.count, 2);
+    assert_eq!(check.status, crate::pcsetup::Status::Warn);
+    assert!(
+        check.detail.contains(
+            "card0 NVIDIA GeForce RTX 3070: PCIe x8 (max x8), CPU-visible VRAM BAR unknown"
+        )
+    );
+    assert!(check.detail.contains(
+        "card1 AMD Radeon RX 6800: PCIe unknown (max unknown), CPU-visible VRAM BAR 256 MiB"
+    ));
+    assert!(check.detail.contains("Guest selection unverified"));
+    // Capability fields follow the primary (NVIDIA) adapter; bus reports stay per-card.
+    assert_eq!(hw.vendor_id, Some(0x10de));
+    assert_eq!(hw.vram_bytes, Some(8192 * 1024 * 1024));
+    assert_eq!(
+        hw.arch,
+        crate::hardware::architecture(Some("card0 NVIDIA GeForce RTX 3070"))
+    );
 }
